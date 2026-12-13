@@ -14,7 +14,11 @@ body, a search pattern or a heredoc written by cat/tee -- in a line whose every
 command never executes its input -- is data, not a termination. Nor is
 ``docker [container] stop|kill|rm`` of containers the agent labelled
 ``aiplaybook.ephemeral=true`` when it created them, which ``docker inspect``
-confirms at hook time. Whatever this module cannot prove still blocks.
+confirms at hook time; the same holds for ``docker compose -p P down|stop|kill|rm``
+when every container of project P (and, with ``-v``, every volume of it) carries
+the label. Read-only docker commands (``docker volume ls``, ``docker network ls``,
+``docker ps``, ``docker inspect`` ...) may share a line with such a removal.
+Whatever this module cannot prove still blocks.
 
 CLI:
     python scripts/rules/confirm-before-termination.rule.py validate
@@ -79,7 +83,9 @@ _KILL_PATTERNS = [
     # (`-p proj`, `-f a.yml`). v2 is `docker compose` (space) — the hyphenated
     # v1 pattern never matched it, so `docker compose down -v`, which destroys
     # volumes, walked straight through the gate.
-    r"\bdocker[-\s]+compose\s+(?:-{1,2}[\w-]+(?:[=\s]+[^\s]+)?\s+)*(down|stop|kill|rm)\b",
+    # The `docker` global flags may sit before `compose` too
+    # (`docker --context prod compose down` was not matched at all).
+    r"\bdocker(?:-|\s+(?:-{1,2}[\w-]+(?:[=\s]+[^\s-]\S*)?\s+)*)compose\s+(?:-{1,2}[\w-]+(?:[=\s]+[^\s]+)?\s+)*(down|stop|kill|rm)\b",
     # Deleting a live k8s workload is the cluster-native equivalent of
     # `docker rm`, and was ungated entirely.
     r"\bkubectl\s+delete\b",
@@ -336,7 +342,18 @@ _PLAIN = frozenset({
     "cat", "tee", "head", "tail", "wc", "uniq", "cut", "tr", "ls", "pwd", "cd", "echo", "true",
     "mkdir", "ps", "dmesg",
 })
-_READ_ONLY_SUBCOMMANDS = {"docker": {"logs", "ps"}, "kubectl": {"logs", "get", "describe"}}
+_READ_ONLY_SUBCOMMANDS = {"kubectl": {"logs", "get", "describe"}}
+# `docker volume ls` and `docker network ls` ended an otherwise passable cleanup line
+# (observed 2026-12-13): `docker <noun> <sub>` and `docker compose <sub>` that only list
+# or print, never run, create or remove anything.
+_DOCKER_READ_ONLY_TOP = frozenset({"logs", "ps", "inspect", "images", "info", "version"})
+_DOCKER_READ_ONLY_NOUN = {
+    "container": {"ls", "list", "ps", "inspect", "logs"},
+    "image": {"ls", "list", "inspect"},
+    "network": {"ls", "list", "inspect"},
+    "volume": {"ls", "list", "inspect"},
+}
+_COMPOSE_READ_ONLY = frozenset({"ps", "ls", "logs"})
 _GIT_SUBCOMMANDS = {"add", "commit", "diff", "fetch", "grep", "log", "push", "show", "status", "tag"}
 _GH_SUBCOMMANDS = {"create", "edit", "comment", "view", "list", "status", "checks", "diff"}
 
@@ -404,6 +421,9 @@ def _inert_spans(c: _Cmd) -> list[tuple[int, int]]:
             spans, reads_body = _options(args[2:], **_GH_TEXT)
     elif name in _SEARCH:
         spans, _ = _options(args, **_SEARCH[name])
+    elif name == "docker":
+        if not _docker_read_only(c):
+            raise _Ambiguous
     elif name in _READ_ONLY_SUBCOMMANDS:
         if not args or args[0].value not in _READ_ONLY_SUBCOMMANDS[name]:
             raise _Ambiguous
@@ -460,37 +480,178 @@ def _docker_kill(c: _Cmd) -> tuple[tuple[int, int], list[str]] | None:
     return (w[0].start, w[i].end), targets
 
 
-def _all_ephemeral(targets: list[str]) -> bool:
-    """True only when docker confirms that every target carries the label."""
+def _docker_out(argv: list[str]) -> list[str] | None:
+    """Non-blank stdout lines of `docker <argv>`; None on any error, timeout or non-zero exit."""
     try:
         proc = subprocess.run(
-            ["docker", "inspect", "--type", "container", "--format", "{{json .Config.Labels}}", *targets],
+            ["docker", *argv],
             capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
             timeout=_INSPECT_TIMEOUT_S, check=False,
         )
-        labels = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return [line for line in proc.stdout.splitlines() if line.strip()]
+
+
+def _all_labelled(inspect: list[str], fmt: str, targets: list[str]) -> bool:
+    """True only when docker confirms that every target carries the label."""
+    lines = _docker_out([*inspect, "--format", fmt, *targets])
+    if lines is None or len(lines) != len(targets):
         return False
-    return (
-        proc.returncode == 0
-        and len(labels) == len(targets)
-        and all(isinstance(lb, dict) and lb.get(EPHEMERAL_LABEL) == "true" for lb in labels)
-    )
+    try:
+        labels = [json.loads(line) for line in lines]
+    except ValueError:
+        return False
+    return all(isinstance(lb, dict) and lb.get(EPHEMERAL_LABEL) == "true" for lb in labels)
+
+
+def _all_ephemeral(targets: list[str]) -> bool:
+    return _all_labelled(["inspect", "--type", "container"], "{{json .Config.Labels}}", targets)
+
+
+# --- Compose projects ------------------------------------------------------------
+#
+# `docker compose -p P down|stop|kill|rm` acts on every container of project P, so
+# it passes only when docker confirms that EVERY container of P carries the label
+# (and, when the verb also removes volumes, every volume of P). The project must be
+# named in the line itself: `-p/--project-name`, or an inline
+# `COMPOSE_PROJECT_NAME=<name>` prefix. Without either, compose takes the name from
+# the shell's environment, an .env file, the `name:` key of the compose files or the
+# directory name, and the hook can see none of those from where it runs, so it
+# cannot know which project the command touches: it blocks. A project with no
+# container at all blocks too (a mistyped name, or nothing to prove).
+
+_PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]*")
+_PROJECT_LABEL = "com.docker.compose.project"
+_VOLUME_FLAGS = {"-v", "--volumes"}
+# verb -> (short options taking a value, long options taking a value, allowed options)
+_COMPOSE_KILL = {
+    "down": ("t", ("--timeout",), {"-t", "--timeout", "--remove-orphans"} | _VOLUME_FLAGS),
+    "stop": ("t", ("--timeout",), {"-t", "--timeout"}),
+    "kill": ("s", ("--signal",), {"-s", "--signal", "--remove-orphans"}),
+    "rm": ("", (), {"-f", "--force", "-s", "--stop"} | _VOLUME_FLAGS),
+}
+
+
+def _compose_head(w: list[_Word]):
+    """(index of the `docker` word, project name or None, index of the compose verb
+    or None) for a `[COMPOSE_PROJECT_NAME=x] docker compose|docker-compose [-p P]
+    [-f F] <verb>` command; None for any other command. Raises _Ambiguous for a
+    compose command whose project or verb it cannot read with certainty."""
+    i, project = 0, None
+    while i < len(w) and w[i].plain and w[i].value.startswith("COMPOSE_PROJECT_NAME="):
+        project = w[i].value.partition("=")[2]
+        i += 1
+    if i >= len(w) or not w[i].plain:
+        return None
+    if w[i].value == "docker-compose":
+        j = i + 1
+    elif w[i].value == "docker" and i + 1 < len(w) and w[i + 1].value == "compose":
+        j = i + 2
+    else:
+        return None
+    if any(x.glob for x in w):
+        raise _Ambiguous  # an unquoted glob could expand into a flag or the verb
+    n = len(w)
+    while j < n:
+        v = w[j].value
+        if v in ("-p", "--project-name", "-f", "--file"):
+            if j + 1 >= n:
+                raise _Ambiguous
+            if v in ("-p", "--project-name"):
+                project = w[j + 1].value
+            j += 2
+        elif v.startswith("--project-name="):
+            project = v.partition("=")[2]
+            j += 1
+        elif v.startswith("--file="):
+            j += 1
+        elif v.startswith("-"):
+            raise _Ambiguous  # --env-file, --project-directory, --profile, -H ...: not modelled
+        else:
+            break
+    return i, project, (j if j < n else None)
+
+
+def _compose_kill(c: _Cmd) -> tuple[tuple[int, int], str, bool] | None:
+    """(span of `docker compose ... <verb>`, project, removes volumes) for a plain
+    `docker compose [-p P] [-f F] down|stop|kill|rm`; None for any other command.
+    Raises _Ambiguous for such a command that it cannot vouch for."""
+    w = c.words
+    head = _compose_head(w)
+    if head is None or head[2] is None or w[head[2]].value not in _COMPOSE_KILL:
+        return None
+    start, project, k = head
+    if project is None or not _PROJECT.fullmatch(project) or c.heredocs:
+        raise _Ambiguous
+    short, long, allowed = _COMPOSE_KILL[w[k].value]
+    volumes = False
+    for opt, _, word in _walk(w[k + 1:], short, long):
+        if opt is None:
+            if not _CONTAINER.fullmatch(word.value):
+                raise _Ambiguous  # a service name must be a literal
+        elif opt not in allowed:
+            raise _Ambiguous
+        else:
+            volumes = volumes or opt in _VOLUME_FLAGS
+    return (w[start].start, w[k].end), project, volumes
+
+
+def _docker_read_only(c: _Cmd) -> bool:
+    """True for a docker command that only lists or prints: `docker ps|logs|inspect|
+    images|info|version`, `docker container|image|network|volume ls|inspect...`,
+    `docker compose [-p P] [-f F] ps|ls|logs`."""
+    w = c.words
+    head = _compose_head(w)
+    if head is not None:
+        return head[2] is not None and w[head[2]].value in _COMPOSE_READ_ONLY
+    args = w[1:]
+    if not args or not args[0].plain:
+        return False
+    first = args[0].value
+    if first in _DOCKER_READ_ONLY_TOP:
+        return True
+    return first in _DOCKER_READ_ONLY_NOUN and len(args) > 1 and args[1].value in _DOCKER_READ_ONLY_NOUN[first]
+
+
+def _project_ephemeral(project: str, volumes: bool) -> bool:
+    """True only when docker confirms that every container of the compose project
+    (and, if `volumes`, every volume of it) carries the label."""
+    selector = ["--filter", f"label={_PROJECT_LABEL}={project}"]
+    ids = _docker_out(["ps", "-a", "-q", "--no-trunc", *selector])
+    if not ids or not all(re.fullmatch(r"[0-9a-f]{12,64}", i) for i in ids):
+        return False
+    if not _all_ephemeral(ids):
+        return False
+    if volumes:
+        names = _docker_out(["volume", "ls", "-q", *selector])
+        if names is None or not all(_CONTAINER.fullmatch(n) for n in names):
+            return False
+        if names and not _all_labelled(["volume", "inspect"], "{{json .Labels}}", names):
+            return False
+    return True
 
 
 def _analyse(cmd: str):
-    """(data spans, docker verb spans, docker targets) of a line, or None when
-    any part of it cannot be proven."""
+    """(data spans, docker verb spans, docker targets, compose projects) of a
+    line, or None when any part of it cannot be proven."""
     try:
-        data, verbs, targets = [], [], []
+        data, verbs, targets, projects = [], [], [], []
         for c in _parse(cmd):
             dk = _docker_kill(c)
-            if dk is None:
-                data += _inert_spans(c)
-            else:
+            if dk is not None:
                 verbs.append(dk[0])
                 targets += dk[1]
-        return data, verbs, targets
+                continue
+            ck = _compose_kill(c)
+            if ck is not None:
+                verbs.append(ck[0])
+                projects.append((ck[1], ck[2]))
+                continue
+            data += _inert_spans(c)
+        return data, verbs, targets, projects
     except Exception:  # noqa: BLE001 -- _Ambiguous, or a bug here: either way it must not allow
         return None
 
@@ -501,13 +662,19 @@ def _inside(span: tuple[int, int], regions: list[tuple[int, int]]) -> bool:
 
 def _may_pass(cmd: str, spans: list[tuple[int, int]]) -> bool:
     """True when every kill match is data the line never runs, or the verb of a
-    `docker stop|kill|rm` whose targets docker confirms are all throwaway."""
+    `docker stop|kill|rm` whose targets docker confirms are all throwaway, or of
+    a compose `-p P down|stop|kill|rm` whose project docker confirms is all
+    throwaway."""
     analysis = _analyse(cmd)
     if analysis is None:
         return False
-    data, verbs, targets = analysis
+    data, verbs, targets, projects = analysis
     rest = [s for s in spans if not _inside(s, data)]
-    return not rest or (all(_inside(s, verbs) for s in rest) and bool(targets) and _all_ephemeral(targets))
+    if not rest:
+        return True
+    if not all(_inside(s, verbs) for s in rest) or not (targets or projects):
+        return False
+    return (not targets or _all_ephemeral(targets)) and all(_project_ephemeral(p, v) for p, v in projects)
 
 
 def _override_active() -> bool:
@@ -607,7 +774,9 @@ def pretooluse(event: dict):
                 "literally (a quoted commit -m / gh --body, a grep pattern, a heredoc "
                 "into cat, tee or `git commit -F -`), never through $(...). Start a "
                 f"throwaway container of your own with `--label {EPHEMERAL_LABEL}=true`: "
-                "`docker stop|kill|rm <name>` of it then passes without asking."
+                "`docker stop|kill|rm <name>` of it then passes without asking, and so does "
+                "`docker compose -p <project> down|stop|kill|rm` when every container of the "
+                "project carries the label."
             )
 
     return allow()

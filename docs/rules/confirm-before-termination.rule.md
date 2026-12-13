@@ -8,7 +8,7 @@ status: enforced
 applies_to: all
 break_glass:
   env: AIPLAYBOOK_CONFIRM_BEFORE_TERMINATION_OVERRIDE
-last_validated: "2026-12-06"
+last_validated: "2026-12-13"
 ---
 
 # confirm-before-termination
@@ -88,7 +88,11 @@ The hook reads the command text, so it used to block commands that only
 
    and only when **every** command in the line is one that never executes its
    arguments or its input: the commands above, `git add|diff|fetch|push|show|status`,
-   `gh pr|issue view|list|status|checks|diff`, `docker logs|ps`,
+   `gh pr|issue view|list|status|checks|diff`,
+   `docker logs|ps|inspect|images|info|version`,
+   `docker container ls|ps|inspect|logs`, `docker image ls|inspect`,
+   `docker network ls|inspect`, `docker volume ls|inspect`,
+   `docker compose [-p P] [-f F] ps|ls|logs`,
    `kubectl logs|get|describe`, `cat`, `tee`, `head`, `tail`, `wc`, `uniq`,
    `cut`, `tr`, `ls`, `pwd`, `cd`, `echo`, `true`, `mkdir`, `ps`, `dmesg`.
 
@@ -120,6 +124,58 @@ time, that every target carries `aiplaybook.ephemeral=true`
 container, so the label proves the container was created as throwaway; it
 cannot be granted afterwards. Never put the label on a container the user owns
 or one that must outlive your task.
+
+### A compose project of throwaway containers
+
+`docker compose -p <project> down|stop|kill|rm` (also `docker-compose`, and
+`-f <file>` / `--project-name=<project>`) passes when `docker ps -a --filter
+label=com.docker.compose.project=<project>` lists at least one container and
+`docker inspect` shows that **every** container of the project carries
+`aiplaybook.ephemeral=true`. Put the label on each service when you write the
+compose file (`labels: { aiplaybook.ephemeral: "true" }`):
+
+```
+docker compose -p gplopr2 down
+```
+
+- The project must be **named in the line**: `-p`/`--project-name`, or an inline
+  `COMPOSE_PROJECT_NAME=<name>` prefix. Compose otherwise takes the name from the
+  shell environment, an `.env` file, the `name:` key of the compose files or the
+  directory name; the hook sees none of these where it runs, so
+  `docker compose down` with no `-p` still blocks.
+- The name must be a literal compose accepts (`[a-z0-9][a-z0-9_-]*`); `$VAR`,
+  globs and anything else blocks.
+- One unlabelled container, a project with no containers (a mistyped name, or
+  nothing to prove), an inspect error or a timeout blocks.
+- `down -v` / `--volumes` and `rm -v` also need every volume labelled with the
+  project (`docker volume ls --filter label=com.docker.compose.project=<project>`)
+  to carry the label. Give the volumes `labels:` in the compose file. **Known
+  limit:** compose also removes a volume the file merely *names* (`name:`) even if
+  it exists already, was not created by compose and has no project label; the
+  label check cannot see that. Do not name a volume you do not own in a compose
+  file you take down with `-v`.
+- Networks are not checked (compose labels them, but not with this label), as
+  `docker network rm` is not gated at all.
+- Only `-p`, `-f` (any number) before the verb and, after it, `down`
+  (`-v`, `--remove-orphans`, `-t`), `stop` (`-t`), `kill` (`-s`,
+  `--remove-orphans`), `rm` (`-f`, `-s`, `-v`) and literal service names are
+  modelled. Any other flag (`--env-file`, `--project-directory`, `--rmi`, `-H`,
+  `--context`) blocks.
+
+### A cleanup line
+
+A line that mixes one of these removals with read-only commands passes as a whole,
+for example the usual end-of-task check:
+
+```
+docker rm c1 c2 2>&1 | tail -5; docker volume ls | grep gplopr2; docker network ls | grep gplopr2; ps -axo pid,command | grep gplopr2
+```
+
+Every other command in the line must be on the read-only list under
+[Text is not a termination](#text-is-not-a-termination). `docker volume rm`,
+`docker network rm`, `docker run|exec|rename|cp|system prune`, `kubectl exec`, and
+a pipe or heredoc into `sh`, `bash`, `ssh`, `xargs` or `python` are not on it, so
+a line that carries one of them blocks, labelled containers or not.
 
 The exception is narrow, and everything else blocks as before:
 
