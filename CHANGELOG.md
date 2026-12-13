@@ -2,6 +2,30 @@
 
 All notable changes to `ai-playbook` are documented here. Semver.
 
+## [0.25.2] — 2026-12-13 — the termination gate lets an agent take down its own throwaway compose project
+
+### Fixed
+- **A compose project of throwaway containers could not be taken down.** `docker compose -p P down|stop|kill|rm`
+  (and `docker-compose`) now passes when `docker ps -a --filter label=com.docker.compose.project=P` lists at least
+  one container and `docker inspect` shows that every one carries `aiplaybook.ephemeral=true`. `down -v` / `rm -v`
+  also need every volume of the project labelled. The project must be named in the line (`-p`, `--project-name`, or an
+  inline `COMPOSE_PROJECT_NAME=` prefix); a missing or non-literal name, an unlabelled container, a project with no
+  containers, an unmodelled flag (`--env-file`, `--rmi`, `--context` ...), an inspect error or a timeout still blocks.
+  Known limit, documented in the rule: compose `down -v` also removes a volume its file merely names, which the label
+  check cannot see.
+- **One cleanup line was refused as a whole.** `docker rm c1 c2 | tail; docker volume ls | grep x; docker network
+  ls | grep x; ps ... | grep ...` blocked because `docker volume ls` and `docker network ls` were not on the read-only
+  list, so the line could not be proven and its labelled `docker rm` blocked with it. `docker inspect|images|info|
+  version`, `docker container|image|network|volume ls|inspect`, and `docker compose [-p P] ps|ls|logs` are read-only now.
+  A removal beside anything that can run input (`sh`, `bash`, `ssh`, `xargs`, `python`, `eval`, `docker exec|run`,
+  `kubectl exec`) or change state (`docker volume rm`, `docker network rm`, `docker rename`) still blocks.
+- **`docker --context prod compose down` was not gated at all.** The `docker` global flags before `compose` were not
+  matched; they are now.
+
+### Upgrading
+Bump the pin to `v0.25.2` per `upgrade-playbook-pin.md`; nothing else to configure. Label every service (and named
+volume) of a throwaway compose project with `aiplaybook.ephemeral: "true"` and name the project with `-p`.
+
 ## [0.25.1] — 2026-12-06 — the termination gate stops blocking text that only names a kill verb
 
 ### Fixed
@@ -1887,11 +1911,11 @@ feature alongside caveman.
 
 ### Added — template security guardrails (`feat/template-deny-guardrails`)
 
-- **`permissions.deny` in the new-project template.** `templates/new-project/.claude/settings.json.tmpl` now ships 38 universal safety 
-  guardrails (force-push to main/master, `git reset --hard`, `rm -rf` of system/root 
-  dirs, `DROP DATABASE`/`DROP TABLE`/`TRUNCATE`, `dd`/`mkfs`, `shutdown`/`reboot`) so 
-  every new consumer inherits the deny net. `deny` is enforced even under 
-  `bypassPermissions`. Promoted from the maintainer global config during the 
+- **`permissions.deny` in the new-project template.** `templates/new-project/.claude/settings.json.tmpl` now ships 38 universal safety
+  guardrails (force-push to main/master, `git reset --hard`, `rm -rf` of system/root
+  dirs, `DROP DATABASE`/`DROP TABLE`/`TRUNCATE`, `dd`/`mkfs`, `shutdown`/`reboot`) so
+  every new consumer inherits the deny net. `deny` is enforced even under
+  `bypassPermissions`. Promoted from the maintainer global config during the
   `~/.claude` audit; existing consumers pick it up on next bootstrap-from-template.
 
 ### Added — rules-lifecycle-hardening (`feat/rules-lifecycle-hardening`)

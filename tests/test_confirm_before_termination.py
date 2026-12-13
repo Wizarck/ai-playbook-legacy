@@ -64,6 +64,9 @@ def _no_docker(monkeypatch):
     "docker container rm -f web",
     "docker --context prod stop web",
     "docker -H tcp://10.0.0.5:2376 rm -f web",
+    # ...and so was `compose` behind them.
+    "docker --context prod compose down",
+    "docker -H tcp://10.0.0.5:2376 compose -p proj stop",
 ])
 def test_blocks_bash_termination_verbs(cmd: str) -> None:
     v = rule.pretooluse({"tool_name": "Bash", "tool_input": {"command": cmd}})
@@ -499,6 +502,339 @@ def test_the_refusal_names_the_ephemeral_label() -> None:
     v = rule.pretooluse({"tool_name": "Bash", "tool_input": {"command": "docker stop x"}})
     assert v.blocked
     assert f"--label {rule.EPHEMERAL_LABEL}=true" in v.message
+
+
+# --- a compose project whose every container is throwaway ----------------------
+#
+# Observed 2026-12-13: five labelled containers of one compose project could not
+# be cleaned up by `docker compose down` (blocked), and a one-line cleanup that
+# followed `docker rm c1..c5` with `docker volume ls | grep` was blocked as a
+# whole: `docker volume ls` and `docker network ls` were not on the read-only
+# list, so the line could not be proven and the labelled `docker rm` in it
+# blocked with it.
+
+LAB = {rule.EPHEMERAL_LABEL: "true"}
+PLAIN = {"maintainer": "x"}
+
+
+def _cid(n: int) -> str:
+    return f"{n:012x}"
+
+
+class _Daemon:
+    """A fake `docker` for the compose checks: `ps -a -q --filter label=...project=P`,
+    `inspect --type container`, `volume ls -q --filter ...`, `volume inspect`.
+    `projects` maps a project to {"containers": {id: labels}, "volumes": {name: labels}};
+    `named` maps a container name to its labels."""
+
+    def __init__(self, monkeypatch, projects=None, named=None, error=None):
+        self.projects, self.named, self.error, self.calls = projects or {}, named or {}, error, []
+        self.timeouts: list = []
+        monkeypatch.setattr(rule.subprocess, "run", self.run)
+
+    def _project(self, argv):
+        return argv[argv.index("--filter") + 1].split("=", 2)[2]
+
+    def run(self, argv, **kwargs):
+        self.calls.append(argv)
+        self.timeouts.append(kwargs.get("timeout"))
+        if self.error is not None:
+            raise self.error
+        verb = argv[1:3] if argv[1] == "volume" else argv[1:2]
+        out, rc = "", 0
+        if verb == ["ps"]:
+            out = "".join(i + "\n" for i in self.projects.get(self._project(argv), {}).get("containers", {}))
+        elif verb == ["volume", "ls"]:
+            out = "".join(n + "\n" for n in self.projects.get(self._project(argv), {}).get("volumes", {}))
+        else:
+            known = dict(self.named)
+            for proj in self.projects.values():
+                known.update(proj.get("containers", {}))
+                known.update(proj.get("volumes", {}))
+            targets = argv[argv.index("--format") + 2:]
+            rc = 0 if all(t in known for t in targets) else 1
+            out = "".join(json.dumps(known[t]) + "\n" for t in targets if t in known)
+        return subprocess.CompletedProcess(argv, rc, stdout=out, stderr="")
+
+    def inspected(self) -> bool:
+        return bool(self.calls)
+
+
+def _project(n: int = 3, labels=LAB, volumes=None, first: int = 1) -> dict:
+    return {"containers": {_cid(i): labels for i in range(first, first + n)}, "volumes": volumes or {}}
+
+
+@pytest.mark.parametrize("cmd", [
+    "docker compose -p gplopr2 down",
+    "docker compose -p gplopr2 stop",
+    "docker compose -p gplopr2 kill",
+    "docker compose -p gplopr2 kill -s SIGTERM",
+    "docker compose -p gplopr2 rm -f",
+    "docker compose -p gplopr2 rm -sf",
+    "docker compose --project-name gplopr2 down",
+    "docker compose --project-name=gplopr2 down",
+    "docker compose -f a.yml -f b.yml -p gplopr2 down --remove-orphans -t 2",
+    "docker compose -p gplopr2 stop -t 5 web db",
+    "docker compose -p gplopr2 down >/dev/null 2>&1 || true",
+    "docker-compose -p gplopr2 down",
+    "COMPOSE_PROJECT_NAME=gplopr2 docker compose down",
+    "docker compose -p gplopr2 down 2>&1 | tail -5",
+])
+def test_a_compose_project_of_labelled_containers_can_be_taken_down(monkeypatch, cmd: str) -> None:
+    daemon = _Daemon(monkeypatch, {"gplopr2": _project()})
+    assert not _blocked(cmd), f"unexpected block on: {cmd!r}"
+    assert daemon.inspected(), "the project was not checked"
+
+
+def test_the_compose_check_asks_docker_for_every_container_of_the_project(monkeypatch) -> None:
+    daemon = _Daemon(monkeypatch, {"gplopr2": _project(2), "other": _project(1, PLAIN, first=50)})
+    assert not _blocked("docker compose -p gplopr2 down")
+    ps, inspect = daemon.calls
+    assert ps[:5] == ["docker", "ps", "-a", "-q", "--no-trunc"]
+    assert "label=com.docker.compose.project=gplopr2" in ps
+    assert inspect[:4] == ["docker", "inspect", "--type", "container"]
+    assert inspect[-2:] == [_cid(1), _cid(2)]  # the project's containers, not the other project's
+    assert daemon.timeouts and all(0 < t <= 5 for t in daemon.timeouts)
+
+
+@pytest.mark.parametrize("volumes", [{}, {"gplopr2_data": LAB, "gplopr2_cache": LAB}])
+def test_down_with_volumes_passes_when_every_volume_is_labelled(monkeypatch, volumes) -> None:
+    _Daemon(monkeypatch, {"gplopr2": _project(volumes=volumes)})
+    for cmd in ("docker compose -p gplopr2 down -v", "docker compose -p gplopr2 down --volumes",
+                "docker compose -p gplopr2 rm -fv"):
+        assert not _blocked(cmd), f"unexpected block on: {cmd!r}"
+
+
+def test_down_without_volumes_does_not_look_at_volumes(monkeypatch) -> None:
+    daemon = _Daemon(monkeypatch, {"gplopr2": _project(volumes={"gplopr2_data": PLAIN})})
+    assert not _blocked("docker compose -p gplopr2 down")
+    assert not any(c[1:3] == ["volume", "ls"] for c in daemon.calls)
+
+
+# The observed cleanup line, and its neighbours: a labelled `docker rm` next to commands that
+# only list or print.
+
+_OBSERVED = (
+    "docker rm c1 c2 c3 c4 c5 2>&1 | tail -5; docker volume ls --format '{{.Name}}' | grep -i gplopr2; "
+    "docker network ls --format '{{.Name}}' | grep -i gplopr2; echo '--- procs'; "
+    "ps -axo pid,etime,command | grep -iE 'playwright (install|cli)|npx playwright|gplopr2|local-pr2' "
+    "| grep -v grep | cut -c1-200"
+)
+
+
+def test_the_observed_cleanup_line_passes(monkeypatch) -> None:
+    daemon = _Daemon(monkeypatch, named={f"c{i}": LAB for i in range(1, 6)})
+    assert not _blocked(_OBSERVED)
+    assert len(daemon.calls) == 1  # one inspect of the five names; nothing else asked of docker
+
+
+@pytest.mark.parametrize("tail", [
+    "docker volume ls -q",
+    "docker network ls",
+    "docker network inspect bridge",
+    "docker volume inspect v1",
+    "docker container ls -a",
+    "docker image ls",
+    "docker ps -a --filter name=gplopr2",
+    "docker inspect c9",
+    "docker images",
+    "docker compose -p gplopr2 ps",
+    "docker compose ls",
+    "docker compose -p gplopr2 logs --tail 5",
+])
+def test_a_labelled_removal_beside_a_read_only_docker_command_passes(monkeypatch, tail) -> None:
+    _Daemon(monkeypatch, named={"c1": LAB, "c9": PLAIN})
+    assert not _blocked(f"docker rm c1; {tail}"), tail
+    assert not _blocked(f"{tail} | grep x && docker rm c1"), tail
+
+
+def test_a_compose_takedown_beside_read_only_commands_passes(monkeypatch) -> None:
+    _Daemon(monkeypatch, {"gplopr2": _project()})
+    assert not _blocked(
+        "docker compose -p gplopr2 down 2>&1 | tail -3; docker volume ls | grep gplopr2; docker network ls | wc -l"
+    )
+
+
+@pytest.mark.parametrize("cmd", [
+    "docker volume ls --format '{{.Name}}'",
+    "docker network ls | grep x",
+    "docker compose -p gplopr2 ps",
+    "docker inspect c9",
+])
+def test_read_only_docker_commands_alone_were_never_gated(monkeypatch, cmd: str) -> None:
+    daemon = _Daemon(monkeypatch)
+    assert not _blocked(cmd)
+    assert not daemon.inspected()
+
+
+# Negative controls: each stays blocked.
+
+
+@pytest.mark.parametrize("project", [
+    _project(3, PLAIN),                                  # nothing labelled
+    {"containers": {_cid(1): LAB, _cid(2): PLAIN}},      # mixed labels: one unlabelled
+    {"containers": {_cid(1): LAB, _cid(2): {rule.EPHEMERAL_LABEL: "false"}}},
+    {"containers": {_cid(1): LAB, _cid(2): None}},       # a container with no labels at all
+    {"containers": {}},                                  # no container: a mistyped name, or nothing to prove
+])
+@pytest.mark.parametrize("verb", ["down", "stop", "kill", "rm -f", "down -v"])
+def test_a_compose_project_that_is_not_all_labelled_still_blocks(monkeypatch, project, verb) -> None:
+    _Daemon(monkeypatch, {"gplopr2": project})
+    assert _blocked(f"docker compose -p gplopr2 {verb}")
+
+
+def test_an_unknown_compose_project_blocks(monkeypatch) -> None:
+    _Daemon(monkeypatch, {"gplopr2": _project()})
+    assert _blocked("docker compose -p someotherproject down")
+
+
+@pytest.mark.parametrize("cmd", [
+    "docker compose -p gplopr2 down -v",
+    "docker compose -p gplopr2 down --volumes",
+    "docker compose -p gplopr2 rm -fv",
+])
+def test_down_with_volumes_blocks_when_a_volume_is_not_labelled(monkeypatch, cmd: str) -> None:
+    _Daemon(monkeypatch, {"gplopr2": _project(volumes={"gplopr2_data": LAB, "gplopr2_db": PLAIN})})
+    assert _blocked(cmd), f"expected block on: {cmd!r}"
+
+
+def test_down_with_volumes_blocks_when_a_volume_has_no_labels_at_all(monkeypatch) -> None:
+    _Daemon(monkeypatch, {"gplopr2": _project(volumes={"gplopr2_data": None})})
+    assert _blocked("docker compose -p gplopr2 down -v")
+
+
+def test_the_same_project_is_fine_without_volumes_but_blocks_with_them(monkeypatch) -> None:
+    _Daemon(monkeypatch, {"gplopr2": _project(volumes={"gplopr2_db": PLAIN})})
+    assert not _blocked("docker compose -p gplopr2 down")
+    assert _blocked("docker compose -p gplopr2 down -v")
+
+
+@pytest.mark.parametrize("cmd", [
+    "docker compose down",                               # the project is not named: the hook cannot know it
+    "docker compose -f a.yml down",
+    "docker compose -p GPLOPR2 down",                    # not a name compose accepts
+    "docker compose -p '' down",
+    'docker compose -p "$P" down',
+    "docker compose -p gplo* down",
+    "docker compose -p gplopr2 down $(echo -v)",
+    "docker compose -p gplopr2 down --rmi all",          # removes images: not modelled
+    "docker compose -p gplopr2 down --env-file x",
+    "docker compose --env-file x -p gplopr2 down",
+    "docker compose --project-directory /srv -p gplopr2 down",
+    "docker compose -p gplopr2 down svc*",
+    "docker compose -p gplopr2 rm --all",
+    "docker compose --context prod -p gplopr2 down",
+    "docker --context prod compose -p gplopr2 down",
+    "DOCKER_HOST=ssh://prod docker compose -p gplopr2 down",
+    "COMPOSE_FILE=x.yml docker compose -p gplopr2 down",
+    "COMPOSE_PROJECT_NAME=$P docker compose down",
+    "COMPOSE_PROJECT_NAME= docker compose down",
+    "docker compose -p gplopr2 down <<'EOF'\nx\nEOF",
+    "sh -c 'docker compose -p gplopr2 down'",
+    "ssh h docker compose -p gplopr2 down",
+])
+def test_a_compose_command_the_hook_cannot_vouch_for_blocks_without_asking_docker(monkeypatch, cmd) -> None:
+    daemon = _Daemon(monkeypatch, {"gplopr2": _project()})
+    assert _blocked(cmd), f"expected block on: {cmd!r}"
+    assert not daemon.inspected(), "docker was asked about a command the hook cannot vouch for"
+
+
+@pytest.mark.parametrize("error", [
+    subprocess.TimeoutExpired(cmd="docker", timeout=3),
+    FileNotFoundError("docker"),
+    PermissionError("docker.sock"),
+])
+def test_a_compose_check_that_errors_or_times_out_blocks(monkeypatch, error) -> None:
+    _Daemon(monkeypatch, {"gplopr2": _project()}, error=error)
+    assert _blocked("docker compose -p gplopr2 down")
+    assert _blocked("docker compose -p gplopr2 down -v")
+
+
+def test_an_inspect_that_answers_for_fewer_containers_than_asked_blocks(monkeypatch) -> None:
+    """A zero exit with a missing answer is not a proof for the container it skipped."""
+    daemon = _Daemon(monkeypatch, {"gplopr2": _project(2)})
+    real = daemon.run
+
+    def short(argv, **kwargs):
+        done = real(argv, **kwargs)
+        if argv[1] == "inspect":
+            done.stdout = done.stdout.splitlines()[0] + "\n"
+        return done
+
+    monkeypatch.setattr(rule.subprocess, "run", short)
+    assert _blocked("docker compose -p gplopr2 down")
+
+
+@pytest.mark.parametrize("cmd", [
+    "docker compose -p gplopr2 down && docker compose -p gplopr2 up -d",
+    "docker compose -p gplopr2 down; docker run -d --name x alpine",
+    "docker compose -p gplopr2 down; docker network rm gplopr2_default",
+    "docker compose -p gplopr2 down; docker volume rm gplopr2_data",
+    "docker compose -p gplopr2 down; docker volume prune -f",
+    "docker compose -p gplopr2 down; docker exec c1 sh",
+    "docker compose -p gplopr2 down; docker compose -p gplopr2 exec web sh",
+    "docker compose -p gplopr2 down; docker rename prod-db x",
+    "docker compose -p gplopr2 down; docker system prune -af",
+    "docker compose -p gplopr2 down && kill 1",
+    "docker compose -p gplopr2 down && docker stop web2",
+    "docker compose -p gplopr2 down && docker compose -p prod down",
+    "docker compose -p gplopr2 down && systemctl stop nginx",
+    "docker compose -p gplopr2 down && kubectl delete pod x",
+])
+def test_a_compose_takedown_next_to_anything_that_acts_blocks(monkeypatch, cmd: str) -> None:
+    _Daemon(monkeypatch, {"gplopr2": _project(), "prod": _project(1, PLAIN, first=60)}, named={"web2": PLAIN})
+    assert _blocked(cmd), f"expected block on: {cmd!r}"
+
+
+@pytest.mark.parametrize("cmd", [
+    # A labelled removal next to something that can run its input or its arguments.
+    "docker rm c1; docker volume ls | xargs docker volume rm",
+    "docker rm c1; docker network ls | sh",
+    "docker rm c1; docker volume ls | bash",
+    "docker rm c1; docker volume ls -q | python3 -c 'import sys'",
+    "docker rm c1; ssh h 'docker volume ls'",
+    "docker rm c1; sh -c 'docker network ls'",
+    "docker rm c1; eval 'docker network ls'",
+    "docker rm c1; kubectl exec p -- sh",
+    "docker rm c1; docker exec c2 sh",
+    "docker rm c1; docker run --rm alpine sh",
+    "docker rm c1; docker network rm n1",
+    "docker rm c1; docker volume rm v1",
+    "docker rm c1; docker network create n2",
+    "docker rm c1; docker volume prune -f",
+    "docker rm c1; docker image rm img",
+    "docker rm c1; docker container prune -f",
+    "docker rm c1; docker ps -q | xargs docker rm -f",
+    "docker rm c1; docker ps --format '{{.Names}}' | xargs -n1 echo",
+    "docker rm c1; docker --context prod ps",
+    "DOCKER_HOST=ssh://prod docker volume ls; docker rm c1",
+    "docker rm c1; docker volume ls $(echo --help)",
+    "docker rm c1; docker volume",
+    "docker rm c1; docker",
+    "docker rm c1; docker system df",
+    "docker rm c1; docker plugin ls",
+    "docker rm c1; docker context ls",
+    "docker rm c1; docker events",
+    "docker rm c1; docker cp c2:/x .",
+])
+def test_a_labelled_removal_beside_anything_that_can_execute_or_change_state_blocks(monkeypatch, cmd) -> None:
+    _Daemon(monkeypatch, named={"c1": LAB, "c2": LAB})
+    assert _blocked(cmd), f"expected block on: {cmd!r}"
+
+
+@pytest.mark.parametrize("cmd", [
+    "docker rm c1 c2; docker volume ls | grep x",     # c2 is not labelled
+    "docker volume ls; docker rm c2",
+    "docker rm -f $(docker ps -aq)",
+    "docker rm -f $(docker ps -aq --filter label=aiplaybook.ephemeral=true)",
+    "docker rm -f `docker ps -aq`",
+    "docker rm -f c*",
+    "docker rm c1 -- $X",
+    "docker volume ls; docker rm \"$C\"",
+])
+def test_the_labelled_container_rules_still_hold_in_a_mixed_line(monkeypatch, cmd: str) -> None:
+    _Daemon(monkeypatch, named={"c1": LAB, "c2": PLAIN})
+    assert _blocked(cmd), f"expected block on: {cmd!r}"
 
 
 # --- CLI validate is a no-op ------------------------------------------------
