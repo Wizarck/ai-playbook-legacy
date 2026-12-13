@@ -1,4 +1,11 @@
-# ai-playbook
+# ai-playbook (legacy)
+
+> **DEPRECATED.** This repository is retired and is being archived as `Wizarck/ai-playbook-legacy`. The maintained successor is `Wizarck/ai-playbook`, from version 0.5.0. It is a different and much smaller project, with its own layout and no migration path, and its version numbers start again at 0.x.
+>
+> - **Existing projects** that pin a commit or tag of this repository keep working. Point the submodule URL at `Wizarck/ai-playbook-legacy`, because the old name now belongs to the successor.
+> - **New projects** should use the successor.
+> - This repository receives no more changes.
+
 
 [![test](https://github.com/Wizarck/ai-playbook/actions/workflows/test.yml/badge.svg)](https://github.com/Wizarck/ai-playbook/actions/workflows/test.yml)
 [![validate-pairing](https://github.com/Wizarck/ai-playbook/actions/workflows/validate-pairing.rule.yml/badge.svg)](https://github.com/Wizarck/ai-playbook/actions/workflows/validate-pairing.rule.yml)

@@ -2,6 +2,10 @@
 
 All notable changes to `ai-playbook` are documented here. Semver.
 
+## [Deprecated] — 2026-12-13 — this repository is retired
+
+The repository is archived as `ai-playbook-legacy`. The successor is `ai-playbook` from 0.5.0, a different and smaller project with no migration path. Projects that pin this repository must point their submodule URL at `ai-playbook-legacy`, because the old name now belongs to the successor.
+
 ## [0.25.1] — 2026-12-06 — the termination gate stops blocking text that only names a kill verb
 
 ### Fixed
